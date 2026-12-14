@@ -1,9 +1,9 @@
 /**
  * /changes — 汇总本会话中被 edit / write 工具修改过的文件及增删行数。
  *
- * 实现方式：只读取当前会话的 entry 记录（sessionManager.getEntries()），
+ * 实现方式：只读取当前会话分支的 entry 记录（sessionManager.getBranch()），
  * 从中过滤出成功的 edit / write 工具调用，按文件路径汇总，不调用任何外部命令、
- * 不读取工作区文件、不修改核心包。
+ * 不读取工作区文件、不修改核心包。切到其他分支的历史改动不计入。
  *
  * 统计口径：
  * - write：content 的行数全部记为新增；
@@ -12,6 +12,7 @@
  * - 执行失败（工具结果 isError）的调用不计入。
  */
 
+import { resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 interface FileChange {
@@ -48,9 +49,16 @@ function isToolCallBlock(block: ContentBlock): block is ContentBlock & ToolCallB
 
 export default function changesExtension(pi: ExtensionAPI) {
 	pi.registerCommand("changes", {
-		description: "汇总本会话中被 edit/write 修改的文件及增删行数",
+		description: "汇总当前会话分支中被 edit/write 修改的文件及增删行数",
 		handler: async (_args, ctx) => {
-			const entries = ctx.sessionManager.getEntries();
+			const entries = ctx.sessionManager.getBranch();
+
+			// 同一文件的不同写法（如 demo.txt 与 ./demo.txt）归并为同一个键；
+			// 不同目录下的同名文件各自保留。显示时沿用第一次出现的写法。
+			const pathKey = (path: string): string => {
+				const absolute = resolve(ctx.cwd, path);
+				return process.platform === "win32" ? absolute.toLowerCase() : absolute;
+			};
 
 			// 第一遍：收集执行失败的工具调用 id，这些调用不计入统计。
 			const failedCallIds = new Set<string>();
@@ -69,10 +77,11 @@ export default function changesExtension(pi: ExtensionAPI) {
 			// 第二遍：按首次出现顺序汇总成功的 edit / write 调用。
 			const changes = new Map<string, FileChange>();
 			const getChange = (path: string): FileChange => {
-				let change = changes.get(path);
+				const key = pathKey(path);
+				let change = changes.get(key);
 				if (!change) {
 					change = { path, added: 0, removed: 0, writes: 0, edits: 0 };
-					changes.set(path, change);
+					changes.set(key, change);
 				}
 				return change;
 			};
@@ -131,6 +140,7 @@ export default function changesExtension(pi: ExtensionAPI) {
 				lines.push(`  ${change.path}  +${change.added} -${change.removed}  （${ops.join("，")}）`);
 			}
 			lines.push("统计口径：write 的 content 全部记为新增；edit 的 newText / oldText 分别记为新增 / 删除。");
+			lines.push("统计范围：当前会话分支（切走的其他分支不计入）；同一文件的不同路径写法已合并。");
 			ctx.ui.notify(lines.join("\n"), "info");
 		},
 	});
